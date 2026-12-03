@@ -1,0 +1,92 @@
+# SPDX-License-Identifier: GPL-3.0-only
+#
+# Integration test scenarios carry real-world lockfiles (Gemfile.lock,
+# yarn.lock, go.mod, ...) that are never shipped, yet GitHub's dependency
+# graph raises Dependabot alerts for them, burying the alerts that matter.
+# Neither dependabot.yml `exclude-paths` [1] nor the built-in auto-triage
+# rules (no path globs, no API) can exclude a whole directory, so dismiss
+# matching alerts ourselves. The default GITHUB_TOKEN cannot write Dependabot
+# alerts, hence the dedicated GitHub App.
+#
+# Setup: create a GitHub App with only the "Dependabot alerts: Read and
+# write" repository permission, install it on this repository, then set the
+# DEPENDABOT_TRIAGE_APP_ID variable and the
+# DEPENDABOT_TRIAGE_APP_PRIVATE_KEY secret.
+#
+# [1] https://github.com/dependabot/dependabot-core/issues/14408
+name: Dismiss Dependabot alerts from test fixtures
+
+on:
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Only list the alerts that would be dismissed
+        type: boolean
+        default: true
+
+permissions: {}
+
+jobs:
+  dismiss:
+    # Skip instead of failing hourly on forks that have not set up the App
+    if: vars.DEPENDABOT_TRIAGE_APP_ID != ''
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Create GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        # app-id is deprecated in favour of client-id, but actionlint (as of
+        # 1.7.12) doesn't know client-id yet and rejects it. Switch, including
+        # the repo variable, once actionlint catches up.
+        with:
+          app-id: ${{ vars.DEPENDABOT_TRIAGE_APP_ID }}
+          private-key: ${{ secrets.DEPENDABOT_TRIAGE_APP_PRIVATE_KEY }}
+          repositories: ${{ github.event.repository.name }}
+          permission-vulnerability-alerts: write
+
+      - name: Dismiss alerts
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          REPO: ${{ github.repository }}
+          # Scheduled runs have no inputs and must actually dismiss
+          DRY_RUN: ${{ inputs.dry_run || false }}
+          MANIFEST_PATH_PREFIX: tests/
+          COMMENT: >-
+            Integration test fixture, never shipped. Auto-dismissed by the
+            "${{ github.workflow }}" workflow.
+        run: |
+          set -euo pipefail
+
+          alerts=$(gh api --paginate \
+            "repos/${REPO}/dependabot/alerts?state=open&per_page=100" \
+            --jq '.[]
+              | select(.dependency.manifest_path | startswith(env.MANIFEST_PATH_PREFIX))
+              | [.number, .dependency.manifest_path, .security_advisory.ghsa_id]
+              | @tsv')
+
+          {
+            echo "### Open alerts under \`${MANIFEST_PATH_PREFIX}\` (dry run: ${DRY_RUN})"
+            echo
+            echo "| Alert | Manifest | Advisory |"
+            echo "| --- | --- | --- |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          count=0
+          while IFS=$'\t' read -r number manifest ghsa; do
+            [[ -z "$number" ]] && continue
+            echo "#${number} ${manifest} ${ghsa}"
+            echo "| #${number} | \`${manifest}\` | ${ghsa} |" >> "$GITHUB_STEP_SUMMARY"
+            if [[ "$DRY_RUN" != "true" ]]; then
+              gh api --silent --method PATCH \
+                "repos/${REPO}/dependabot/alerts/${number}" \
+                -f state=dismissed \
+                -f dismissed_reason=not_used \
+                -f dismissed_comment="$COMMENT"
+            fi
+            count=$((count + 1))
+          done <<< "$alerts"
+
+          echo >> "$GITHUB_STEP_SUMMARY"
+          echo "Matched ${count} alert(s)." | tee -a "$GITHUB_STEP_SUMMARY"
